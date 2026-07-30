@@ -4,7 +4,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import Enum
-from typing import ClassVar, Protocol, Self
+from typing import ClassVar, NamedTuple, Protocol, Self
 
 from humps.main import camelize
 from pydantic import UUID4, AliasChoices, BaseModel, ConfigDict, Field, model_validator
@@ -40,6 +40,13 @@ def UpdatedAtField(*args, **kwargs):
 class SearchType(Enum):
     fuzzy = "fuzzy"
     tokenized = "tokenized"
+
+
+class SearchToken(NamedTuple):
+    """A single term of a search. Terms the user quoted are literal and are never matched fuzzily"""
+
+    value: str
+    literal: bool = False
 
 
 class MealieModel(BaseModel):
@@ -136,6 +143,29 @@ class MealieModel(BaseModel):
         return []
 
     @classmethod
+    def search_filters(
+        cls,
+        model_properties: list[InstrumentedAttribute],
+        search_type: SearchType,
+        search_list: list[SearchToken],
+    ) -> list:
+        """
+        Builds one set of filters per searchable property and search token, to be combined with or_
+
+        Tokens are matched by substring, and on postgres also by trigram similarity, unless the
+        token was quoted, which makes it an exact filter.
+        """
+
+        filters = []
+        for prop in model_properties:
+            for token in search_list:
+                if search_type is SearchType.fuzzy and not token.literal:
+                    filters.append(prop.op("%>")(token.value))
+                filters.append(prop.ilike(f"%{token.value}%"))
+
+        return filters
+
+    @classmethod
     def filter_search_query(
         cls,
         db_model: type[SqlAlchemyBase],
@@ -143,7 +173,7 @@ class MealieModel(BaseModel):
         session: Session,
         search_type: SearchType,
         search: str,
-        search_list: list[str],
+        search_list: list[SearchToken],
     ) -> Select:
         """
         Filters a search query based on model attributes
@@ -154,20 +184,21 @@ class MealieModel(BaseModel):
         if not cls._searchable_properties:
             raise AttributeError("Not Implemented")
 
+        if not search_list:
+            return query
+
         model_properties: list[InstrumentedAttribute] = [getattr(db_model, prop) for prop in cls._searchable_properties]
+        filters = cls.search_filters(model_properties, search_type, search_list)
+
         if search_type is SearchType.fuzzy:
             session.execute(text(f"set pg_trgm.word_similarity_threshold = {cls._fuzzy_similarity_threshold};"))
-            filters = [prop.op("%>")(search) for prop in model_properties]
 
-            # trigram ordering by the first searchable property
+            # trigram ordering by the first searchable property, using the whole search string so
+            # that multi-token searches are ranked by overall closeness
             return query.filter(or_(*filters)).order_by(func.least(model_properties[0].op("<->>")(search)))
         else:
-            filters = []
-            for prop in model_properties:
-                filters.extend([prop.like(f"%{s}%") for s in search_list])
-
             # order by how close the result is to the first searchable property
-            return query.filter(or_(*filters)).order_by(desc(model_properties[0].like(f"%{search}%")))
+            return query.filter(or_(*filters)).order_by(desc(model_properties[0].ilike(f"%{search}%")))
 
 
 class HasUUID(Protocol):

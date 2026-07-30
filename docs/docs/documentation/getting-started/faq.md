@@ -93,6 +93,8 @@
     2. Set up a [Postgres](./installation/postgres.md) instance of Mealie
     3. Upload the backup .zip and click to apply it (as as migration)
 
+    Regardless of the database backend, a search is split into individual terms, and anything matching *any* of those terms is returned. Searching for "garlic onion" therefore finds both, and each term is also matched inside longer words. Wrapping a term in quotes keeps several words together and makes it an exact filter, without typo tolerance: `"spring onion"`.
+
 ??? question "How can I attach an image or video to a Recipe?"
 
     ### How can I attach an image or video to a Recipe?

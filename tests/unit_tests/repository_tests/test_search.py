@@ -122,6 +122,79 @@ def test_fuzzy_search(
     assert results and results[0].name == "Table Spoon"
 
 
+def test_multi_term_search(
+    unique_db: AllRepositories,
+    search_units: list[IngredientUnit],  # required so database is populated
+):
+    # each term is matched independently, so unrelated terms can be searched for at once
+    repo = unique_db.ingredient_units
+    pagination = PaginationQuery(page=1, per_page=-1, order_by="created_at", order_direction=OrderDirection.asc)
+    results = repo.page_all(pagination, search="cup pinch").items
+
+    names = {unit.name for unit in results}
+    assert {"Cup", "Píñch"}.issubset(names)
+
+
+def test_search_matches_inside_words(
+    unique_db: AllRepositories,
+    search_units: list[IngredientUnit],  # required so database is populated
+):
+    # a term is also found in the middle of a word, which matters for compound words
+    repo = unique_db.ingredient_units
+    pagination = PaginationQuery(page=1, per_page=-1, order_by="created_at", order_direction=OrderDirection.asc)
+    results = repo.page_all(pagination, search="orse").items
+
+    names = {unit.name for unit in results}
+    assert "Unit with a correct horse battery staple" in names
+
+
+def test_quoted_terms_are_not_split(
+    unique_db: AllRepositories,
+    search_units: list[IngredientUnit],  # required so database is populated
+):
+    # quotes group several words into a single term
+    repo = unique_db.ingredient_units
+    pagination = PaginationQuery(page=1, per_page=-1, order_by="created_at", order_direction=OrderDirection.asc)
+    results = repo.page_all(pagination, search='"very cool name"').items
+
+    assert results and results[0].name == "Unit with a very cool name"
+    assert "Unit with a pretty cool name" not in [unit.name for unit in results]
+
+
+def test_quoted_terms_are_exact(
+    unique_db: AllRepositories,
+    search_units: list[IngredientUnit],  # required so database is populated
+):
+    # only postgres has fuzzy matching to opt out of
+    if unique_db.session.get_bind().name != "postgresql":
+        return
+
+    repo = unique_db.ingredient_units
+    pagination = PaginationQuery(page=1, per_page=-1, order_by="created_at", order_direction=OrderDirection.asc)
+
+    # a typo is tolerated when the term is not quoted
+    assert repo.page_all(pagination, search="tabel").items
+
+    # quoting the same term makes it an exact filter, so the typo no longer matches
+    assert not repo.page_all(pagination, search='"tabel"').items
+
+
+def test_multi_term_search_tolerates_typos(
+    unique_db: AllRepositories,
+    search_units: list[IngredientUnit],  # required so database is populated
+):
+    # only postgres has fuzzy matching
+    if unique_db.session.get_bind().name != "postgresql":
+        return
+
+    repo = unique_db.ingredient_units
+    pagination = PaginationQuery(page=1, per_page=-1, order_by="created_at", order_direction=OrderDirection.asc)
+    results = repo.page_all(pagination, search="tabel pinch").items
+
+    names = {unit.name for unit in results}
+    assert {"Table Spoon", "Píñch"}.issubset(names)
+
+
 def test_random_order_search(
     unique_db: AllRepositories,
     search_units: list[IngredientUnit],  # required so database is populated

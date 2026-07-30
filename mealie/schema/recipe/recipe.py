@@ -16,7 +16,7 @@ from sqlalchemy.orm.interfaces import LoaderOption
 from mealie.core.config import get_app_dirs
 from mealie.core.exceptions import SlugError
 from mealie.db.models.users.users import User
-from mealie.schema._mealie import MealieModel, SearchType
+from mealie.schema._mealie import MealieModel, SearchToken, SearchType
 from mealie.schema._mealie.mealie_model import UpdatedAtField
 from mealie.schema.response.pagination import PaginationBase
 
@@ -321,37 +321,55 @@ class Recipe(RecipeSummary):
 
     @classmethod
     def filter_search_query(
-        cls, db_model, query: Select, session: Session, search_type: SearchType, search: str, search_list: list[str]
+        cls,
+        db_model,
+        query: Select,
+        session: Session,
+        search_type: SearchType,
+        search: str,
+        search_list: list[SearchToken],
     ) -> Select:
         """
-        1. token search looks for any individual exact hit in name, description, and ingredients
-        2. fuzzy search looks for trigram hits in name, description, and ingredients
+        1. every search token is looked for in name, description, and ingredients
+        2. on postgres each token is additionally matched by trigram similarity
         3. Sort order is determined by closeness to the recipe name
         Should search also look at tags?
         """
 
-        if search_type is SearchType.fuzzy:
-            # I would prefer to just do this in the recipe_ingredient.any part of the main query,
-            # but it turns out that at least sqlite wont use indexes for that correctly anymore and
-            # takes a big hit, so prefiltering it is
-            ingredient_ids = (
-                session.execute(
-                    select(RecipeIngredientModel.id).filter(
-                        or_(
-                            RecipeIngredientModel.note_normalized.op("%>")(search),
-                            RecipeIngredientModel.original_text_normalized.op("%>")(search),
+        if not search_list:
+            return query
+
+        # I would prefer to just do this in the recipe_ingredient.any part of the main query,
+        # but it turns out that at least sqlite wont use indexes for that correctly anymore and
+        # takes a big hit, so prefiltering it is
+        ingredient_ids = (
+            session.execute(
+                select(RecipeIngredientModel.id).filter(
+                    or_(
+                        *cls.search_filters(
+                            [
+                                RecipeIngredientModel.note_normalized,
+                                RecipeIngredientModel.original_text_normalized,
+                            ],
+                            search_type,
+                            search_list,
                         )
                     )
                 )
-                .scalars()
-                .all()
             )
+            .scalars()
+            .all()
+        )
 
+        recipe_filters = cls.search_filters(
+            [RecipeModel.name_normalized, RecipeModel.description_normalized], search_type, search_list
+        )
+
+        if search_type is SearchType.fuzzy:
             session.execute(text(f"set pg_trgm.word_similarity_threshold = {cls._fuzzy_similarity_threshold};"))
             return query.filter(
                 or_(
-                    RecipeModel.name_normalized.op("%>")(search),
-                    RecipeModel.description_normalized.op("%>")(search),
+                    *recipe_filters,
                     RecipeModel.recipe_ingredient.any(RecipeIngredientModel.id.in_(ingredient_ids)),
                 )
             ).order_by(  # trigram ordering could be too slow on million record db, but is fine with thousands.
@@ -361,26 +379,12 @@ class Recipe(RecipeSummary):
             )
 
         else:
-            ingredient_ids = (
-                session.execute(
-                    select(RecipeIngredientModel.id).filter(
-                        or_(
-                            *[RecipeIngredientModel.note_normalized.like(f"%{ns}%") for ns in search_list],
-                            *[RecipeIngredientModel.original_text_normalized.like(f"%{ns}%") for ns in search_list],
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-
             return query.filter(
                 or_(
-                    *[RecipeModel.name_normalized.like(f"%{ns}%") for ns in search_list],
-                    *[RecipeModel.description_normalized.like(f"%{ns}%") for ns in search_list],
+                    *recipe_filters,
                     RecipeModel.recipe_ingredient.any(RecipeIngredientModel.id.in_(ingredient_ids)),
                 )
-            ).order_by(desc(RecipeModel.name_normalized.like(f"%{search}%")))
+            ).order_by(desc(RecipeModel.name_normalized.ilike(f"%{search}%")))
 
 
 class RecipeLastMade(BaseModel):
